@@ -337,4 +337,104 @@ describe('API', () => {
       assert.equal(await api.fetchProtectedBranches('desktop', 'desktop'), null)
     })
   })
+
+  describe('fetchCommitIdentities', () => {
+    const createAPI = (request: () => Promise<Response>) => {
+      const api = new API('https://api.github.com', 'token')
+      Reflect.set(api, 'request', request)
+      return api
+    }
+
+    const respondWith = (object: unknown) => async () =>
+      new Response(JSON.stringify({ data: { repository: { object } } }), {
+        status: 200,
+      })
+
+    it('returns the authors and committer along with their avatars', async () => {
+      const api = createAPI(
+        respondWith({
+          authors: {
+            nodes: [
+              {
+                email: 'mona@corp.example',
+                user: { avatarUrl: 'https://avatars.example/u/1?v=4' },
+              },
+              { email: 'stranger@example.com', user: null },
+            ],
+          },
+          committer: {
+            email: 'hubot@corp.example',
+            user: { avatarUrl: 'https://avatars.example/u/2?v=4' },
+          },
+        })
+      )
+
+      assert.deepEqual(
+        await api.fetchCommitIdentities('desktop', 'desktop', 'abc123'),
+        [
+          {
+            email: 'mona@corp.example',
+            avatarURL: 'https://avatars.example/u/1?v=4',
+          },
+          { email: 'stranger@example.com', avatarURL: null },
+          {
+            email: 'hubot@corp.example',
+            avatarURL: 'https://avatars.example/u/2?v=4',
+          },
+        ]
+      )
+    })
+
+    it('skips identities without an email address', async () => {
+      const api = createAPI(
+        respondWith({
+          authors: { nodes: [null, { email: '', user: null }] },
+          committer: null,
+        })
+      )
+
+      assert.deepEqual(
+        await api.fetchCommitIdentities('desktop', 'desktop', 'abc123'),
+        []
+      )
+    })
+
+    it('returns null when the commit is not found', async () => {
+      const api = createAPI(respondWith(null))
+
+      assert.equal(
+        await api.fetchCommitIdentities('desktop', 'desktop', 'abc123'),
+        null
+      )
+    })
+
+    it('throws when the repository is not found', async () => {
+      const api = createAPI(
+        async () =>
+          new Response(
+            JSON.stringify({
+              data: { repository: null },
+              errors: [{ type: 'NOT_FOUND', message: 'Could not resolve' }],
+            }),
+            { status: 200 }
+          )
+      )
+
+      await assert.rejects(
+        api.fetchCommitIdentities('desktop', 'desktop', 'abc123'),
+        /Repository not found \(NOT_FOUND\)/
+      )
+    })
+
+    it('throws when the request fails', async () => {
+      const api = createAPI(async () => {
+        throw new Error('Network request failed')
+      })
+
+      await assert.rejects(
+        api.fetchCommitIdentities('desktop', 'desktop', 'abc123'),
+        /Network request failed/
+      )
+    })
+  })
 })

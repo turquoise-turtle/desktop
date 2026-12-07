@@ -147,6 +147,16 @@ export const isDotComAccount = (account: Account) =>
   account.endpoint === getDotComAPIEndpoint()
 
 /**
+ * Whether or not the given account is an Enterprise Managed User on GitHub.com.
+ *
+ * Managed user logins are the only GitHub.com user logins containing an
+ * underscore (the handle is followed by an underscore and the short code of
+ * the enterprise) which lets us tell them apart without asking the API.
+ */
+export const isEnterpriseManagedUser = (account: Account) =>
+  isDotComAccount(account) && account.login.includes('_')
+
+/**
  * Whether or not the given account is a GitHub Enterprise account (as opposed to
  * a GitHub.com account)
  */

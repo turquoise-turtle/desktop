@@ -20,6 +20,10 @@ import { offsetFrom } from '../../lib/offset-from'
 import { ExpiringOperationCache } from './expiring-operation-cache'
 import { forceUnwrap } from '../../lib/fatal-error'
 import { IKnownBot, knownDotComBots } from '../../models/dot-com-bots'
+import {
+  getManagedUserAvatar,
+  resolveManagedUserAvatar,
+} from './managed-user-avatar'
 
 const avatarTokenCache = new ExpiringOperationCache<
   { endpoint: string; accounts: ReadonlyArray<Account> },
@@ -283,12 +287,29 @@ const getInitialStateForUser = (
   if (user && !user.avatarURL) {
     user = botAvatarCache.tryGet({ user, accounts }) ?? user
   }
+
+  const managedUserAvatar = user
+    ? getManagedUserAvatar(user, accounts)
+    : undefined
+
+  if (user && managedUserAvatar?.kind === 'resolved') {
+    user = { ...user, avatarURL: managedUserAvatar.avatarURL }
+  }
+
   const endpoint = user?.endpoint
   avatarToken ??=
     endpoint && isGHE(endpoint)
       ? avatarTokenCache.tryGet({ endpoint, accounts })
       : undefined
-  const candidates = getAvatarUrlCandidates(user, avatarToken, size)
+
+  // Hold off on loading anything while we're waiting to hear who the host
+  // attributes the commit to. The email lookup can't find managed users but
+  // it can find an unrelated personal account using the same email address
+  // and we don't want to flash the wrong person's avatar.
+  const candidates =
+    managedUserAvatar?.kind === 'pending'
+      ? []
+      : getAvatarUrlCandidates(user, avatarToken, size)
 
   return { user, candidates, avatarToken }
 }
@@ -486,6 +507,7 @@ export class Avatar extends React.Component<IAvatarProps, IAvatarState> {
       oldUser?.email !== newUser?.email
     ) {
       this.resolveBotAvatar()
+      this.resolveManagedUserAvatar()
     }
   }
 
@@ -501,6 +523,7 @@ export class Avatar extends React.Component<IAvatarProps, IAvatarState> {
     pruneExpiredFailingAvatars()
     this.ensureAvatarToken()
     this.resolveBotAvatar()
+    this.resolveManagedUserAvatar()
   }
 
   private resolveBotAvatar() {
@@ -525,6 +548,30 @@ export class Avatar extends React.Component<IAvatarProps, IAvatarState> {
         })
         .catch(noop)
     }
+  }
+
+  private resolveManagedUserAvatar() {
+    const { accounts } = this.props
+    const { user } = this.state
+
+    if (!user || getManagedUserAvatar(user, accounts).kind !== 'pending') {
+      return
+    }
+
+    resolveManagedUserAvatar(user, accounts)
+      .then(() => {
+        const current = this.state.user
+        if (
+          !this.cancelAvatarRequests &&
+          user.endpoint === current?.endpoint &&
+          user.email === current?.email
+        ) {
+          // Whether we got an avatar or not we're done waiting. This either
+          // picks up the resolved avatar or falls back to the email lookup.
+          this.resetAvatarCandidates()
+        }
+      })
+      .catch(noop)
   }
 
   public componentWillUnmount() {

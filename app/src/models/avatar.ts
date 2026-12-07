@@ -24,17 +24,54 @@ export interface IAvatarUser {
    * repositories hosted on non-GitHub services.
    */
   readonly endpoint: string | null
+
+  /**
+   * A commit in a GitHub repository that the user is an author, co-author,
+   * or committer of, if known.
+   *
+   * This lets us ask the host which user it attributes the commit to when the
+   * avatar can't be looked up by email address alone.
+   */
+  readonly commit?: IAvatarUserCommit
 }
 
+/** A reference to a commit in a GitHub repository. */
+export interface IAvatarUserCommit {
+  /** The login of the owner of the GitHub repository */
+  readonly owner: string
+
+  /** The name of the GitHub repository */
+  readonly name: string
+
+  /** The SHA of the commit */
+  readonly sha: string
+}
+
+/**
+ * Get the avatar user for an author.
+ *
+ * @param sha The SHA of a commit made by the author, if there is one
+ */
 export function getAvatarUserFromAuthor(
   author: CommitIdentity | GitAuthor,
-  gitHubRepository: GitHubRepository | null
+  gitHubRepository: GitHubRepository | null,
+  sha?: string
 ) {
+  const commit: IAvatarUserCommit | undefined =
+    gitHubRepository !== null && sha !== undefined
+      ? {
+          owner: gitHubRepository.owner.login,
+          name: gitHubRepository.name,
+          sha,
+        }
+      : undefined
+
   return {
     email: author.email,
     name: author.name,
     endpoint: gitHubRepository === null ? null : gitHubRepository.endpoint,
     avatarURL: undefined,
+    ...(commit ? { commit } : {}),
   }
 }
 
@@ -56,9 +93,15 @@ export function getAvatarUsersForCommit(
 ) {
   const avatarUsers = []
 
-  avatarUsers.push(getAvatarUserFromAuthor(commit.author, gitHubRepository))
+  const { sha } = commit
+
   avatarUsers.push(
-    ...commit.coAuthors.map(x => getAvatarUserFromAuthor(x, gitHubRepository))
+    getAvatarUserFromAuthor(commit.author, gitHubRepository, sha)
+  )
+  avatarUsers.push(
+    ...commit.coAuthors.map(x =>
+      getAvatarUserFromAuthor(x, gitHubRepository, sha)
+    )
   )
 
   const coAuthoredByCommitter = commit.coAuthors.some(
@@ -74,7 +117,7 @@ export function getAvatarUsersForCommit(
     !coAuthoredByCommitter
   ) {
     avatarUsers.push(
-      getAvatarUserFromAuthor(commit.committer, gitHubRepository)
+      getAvatarUserFromAuthor(commit.committer, gitHubRepository, sha)
     )
   }
 

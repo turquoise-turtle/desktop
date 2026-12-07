@@ -60,6 +60,41 @@ type ViewerCopilotResponse = {
   }
 }
 
+/**
+ * A git identity (author, co-author, or committer) of a commit along with
+ * the avatar of the GitHub user the host attributes that identity to.
+ */
+export interface IAPICommitIdentity {
+  /** The email address of the git identity */
+  readonly email: string
+
+  /**
+   * The avatar URL of the user the host attributes the identity to, or null
+   * if the email address doesn't belong to a user visible to the account.
+   */
+  readonly avatarURL: string | null
+}
+
+type CommitActorResponse = {
+  readonly email: string | null
+  readonly user: { readonly avatarUrl: string } | null
+} | null
+
+/** Response type of the GraphQL query for the identities of a commit */
+type CommitIdentitiesResponse = {
+  readonly data?: {
+    readonly repository?: {
+      readonly object?: {
+        readonly authors?: {
+          readonly nodes: ReadonlyArray<CommitActorResponse> | null
+        }
+        readonly committer?: CommitActorResponse
+      } | null
+    } | null
+  } | null
+  readonly errors?: ReadonlyArray<{ readonly type?: string }>
+}
+
 /** Copilot-related info relevant to Desktop */
 type UserCopilotInfo = {
   readonly isCopilotDesktopEnabled: boolean
@@ -2148,6 +2183,87 @@ export class API {
       return await parsedResponse<IAPIFullIdentity>(response)
     } catch (e) {
       log.warn(`fetchUser: failed with endpoint ${this.endpoint}`, e)
+      throw e
+    }
+  }
+
+  /**
+   * Fetch the git identities of a commit and the avatars of the users that
+   * the host attributes them to.
+   *
+   * Unlike looking up an avatar by email address this is resolved on behalf
+   * of the account, meaning it also works for users whose email addresses
+   * aren't publicly resolvable such as Enterprise Managed Users.
+   *
+   * Throws if the request fails or the repository can't be found using the
+   * account.
+   *
+   * @returns The author, any co-authors, and the committer of the commit, or
+   *          null if the commit couldn't be found (it may not have been
+   *          pushed yet).
+   */
+  public async fetchCommitIdentities(
+    owner: string,
+    name: string,
+    sha: string
+  ): Promise<ReadonlyArray<IAPICommitIdentity> | null> {
+    const query = `
+    query ($owner: String!, $name: String!, $oid: GitObjectID!) {
+      repository(owner: $owner, name: $name) {
+        object(oid: $oid) {
+          ... on Commit {
+            authors(first: 25) {
+              nodes {
+                email
+                user {
+                  avatarUrl
+                }
+              }
+            }
+            committer {
+              email
+              user {
+                avatarUrl
+              }
+            }
+          }
+        }
+      }
+    }
+    `
+
+    try {
+      const response = await this.ghRequest('POST', '/graphql', {
+        body: { query, variables: { owner, name, oid: sha } },
+      })
+      const json = await parsedResponse<CommitIdentitiesResponse>(response)
+      const repository = json.data?.repository
+
+      if (!repository) {
+        // Only the error types, the messages tend to name the organisation
+        const types = json.errors?.map(e => e.type ?? 'UNKNOWN').join(', ')
+        throw new Error(`Repository not found (${types || 'no errors'})`)
+      }
+
+      const commit = repository.object
+
+      if (!commit) {
+        return null
+      }
+
+      return [
+        ...(commit.authors?.nodes ?? []),
+        commit.committer ?? null,
+      ].flatMap(actor =>
+        actor?.email
+          ? [{ email: actor.email, avatarURL: actor.user?.avatarUrl ?? null }]
+          : []
+      )
+    } catch (e) {
+      log.warn(
+        `fetchCommitIdentities: failed with endpoint ${this.endpoint}`,
+        e
+      )
       throw e
     }
   }
