@@ -36,6 +36,9 @@ interface ICommitListProps {
   /** The GitHub repository associated with this commit (if found) */
   readonly gitHubRepository: GitHubRepository | null
 
+  /** The login of the account that the repository is assigned to, if any */
+  readonly accountLogin?: string | null
+
   /** The list of commits SHAs to display, in order. */
   readonly commitSHAs: ReadonlyArray<string>
 
@@ -296,6 +299,7 @@ export class CommitList extends React.Component<
       <CommitListItem
         key={commit.sha}
         gitHubRepository={this.props.gitHubRepository}
+        accountLogin={this.props.accountLogin}
         showUnpushedIndicator={showUnpushedIndicator}
         unpushedIndicatorTitle={this.getUnpushedIndicatorTitle(
           isLocal,
@@ -502,7 +506,8 @@ export class CommitList extends React.Component<
 
     const avatarUsers = getAvatarUsersForCommit(
       this.props.gitHubRepository,
-      commit
+      commit,
+      this.props.accountLogin
     )
 
     const {

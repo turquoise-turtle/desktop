@@ -1,6 +1,10 @@
 import { API } from '../../lib/api'
 import { isAttributableEmailFor } from '../../lib/email'
-import { Account, isEnterpriseManagedUser } from '../../models/account'
+import {
+  Account,
+  isEnterpriseManagedUser,
+  isSameAccount,
+} from '../../models/account'
 import { IAvatarUser, IAvatarUserCommit } from '../../models/avatar'
 import { ExpiringOperationCache } from './expiring-operation-cache'
 import noop from 'lodash/noop'
@@ -61,27 +65,94 @@ const getManagedUserAccounts = (
 ) => accounts.filter(a => a.endpoint === endpoint && isEnterpriseManagedUser(a))
 
 /**
- * The repositories that we couldn't reach and when (in milliseconds since
- * the epoch) it's okay to try again.
+ * Get the account to ask about a commit with: the one that the commit's
+ * repository is assigned to, provided that it's a managed user.
+ *
+ * With both a personal and a managed account signed in we'd otherwise ask
+ * about the personal account's repositories too, none of which a managed
+ * user gets to see.
+ */
+function getAccountForCommit(
+  endpoint: string,
+  { accountLogin: login }: IAvatarUserCommit,
+  accounts: ReadonlyArray<Account>
+) {
+  return login === undefined
+    ? undefined
+    : getManagedUserAccounts(endpoint, accounts).find(a =>
+        isSameAccount(a, { endpoint, login })
+      )
+}
+
+/**
+ * How many lookups in a row have to fail before we give up on a repository
+ * for a while. A lone failure is more likely to be a hiccup than a repository
+ * we can't reach and it mustn't undo the lookups succeeding around it.
+ */
+const MaxLookupFailures = 3
+
+interface IFailedRepository {
+  /** The number of lookups that have failed since one last succeeded */
+  readonly failures: number
+
+  /** When (in milliseconds since the epoch) it's okay to try again */
+  readonly retryAt: number
+}
+
+/**
+ * The repositories that we've been unable to reach.
  *
  * Without this we'd go on to ask about every single commit in a repository
- * that none of the accounts have access to, or while we're offline.
+ * that the account has lost access to, or while we're offline.
  */
-const unreachableRepositories = new Map<string, number>()
+const failedRepositories = new Map<string, IFailedRepository>()
 
 const getRepositoryKey = (endpoint: string, commit: IAvatarUserCommit) =>
   `${endpoint}/${commit.owner}/${commit.name}`.toLowerCase()
 
 function isRepositoryUnreachable(endpoint: string, commit: IAvatarUserCommit) {
-  const key = getRepositoryKey(endpoint, commit)
-  const retryAt = unreachableRepositories.get(key)
+  const failed = failedRepositories.get(getRepositoryKey(endpoint, commit))
 
-  if (retryAt !== undefined && retryAt <= Date.now()) {
-    unreachableRepositories.delete(key)
-    return false
+  // The failures are kept once it's time to try again so that it only takes
+  // one more of them to put the repository back on hold.
+  return (
+    failed !== undefined &&
+    failed.failures >= MaxLookupFailures &&
+    failed.retryAt > Date.now()
+  )
+}
+
+/**
+ * How many commits we'll ask about at once. Scrolling through the history of
+ * a repository with lots of contributors would otherwise have us send
+ * requests as fast as rows come into view, and the host limits how many
+ * requests an account can have in flight.
+ */
+const MaxConcurrentLookups = 6
+
+let activeLookups = 0
+const queuedLookups = new Array<() => void>()
+
+async function withLookupSlot<T>(fn: () => Promise<T>): Promise<T> {
+  if (activeLookups < MaxConcurrentLookups) {
+    activeLookups++
+  } else {
+    // Whoever takes us off the queue hands their slot over to us
+    await new Promise<void>(resolve => queuedLookups.push(resolve))
   }
 
-  return retryAt !== undefined
+  try {
+    return await fn()
+  } finally {
+    // Most recent first, that's the rows most likely to still be on screen
+    const next = queuedLookups.pop()
+
+    if (next !== undefined) {
+      next()
+    } else {
+      activeLookups--
+    }
+  }
 }
 
 interface ICommitLookup {
@@ -99,11 +170,18 @@ interface ICommitLookupResult {
 }
 
 /**
+ * The commits we've asked the host about, oldest first. The cache can't tell
+ * us what it holds so this is how we find the results that have expired.
+ */
+const completedLookups = new Array<ICommitLookup>()
+
+/**
  * Tracks which commits we've asked the host about. The identities themselves
  * end up in `attributedEmails`.
  *
  * Results are expired by comparing timestamps rather than by letting the cache
- * schedule their removal since we'd otherwise have one timer per commit.
+ * schedule their removal since we'd otherwise have one timer per commit. See
+ * `pruneExpiredLookups` for what becomes of the ones never asked about again.
  */
 const commitLookups = new ExpiringOperationCache<
   ICommitLookup,
@@ -111,48 +189,56 @@ const commitLookups = new ExpiringOperationCache<
 >(
   ({ endpoint, commit: { owner, name, sha } }) =>
     `${endpoint}/${owner}/${name}@${sha}`.toLowerCase(),
-  async ({ endpoint, commit, accounts }) => {
-    const { owner, name, sha } = commit
-    let reachable = false
+  lookup =>
+    withLookupSlot(() => lookUpCommit(lookup)).finally(() =>
+      completedLookups.push(lookup)
+    )
+)
 
-    // Chances are there's only one managed user account but if there's more
-    // we can't tell which of them has access to the repository.
-    for (const account of getManagedUserAccounts(endpoint, accounts)) {
-      const api = API.fromAccount(account)
-      const identities = await api
-        .fetchCommitIdentities(owner, name, sha)
-        .then(x => {
-          reachable = true
-          return x
-        })
-        .catch(() => null)
+async function lookUpCommit({
+  endpoint,
+  commit,
+  accounts,
+}: ICommitLookup): Promise<ICommitLookupResult> {
+  const { owner, name, sha } = commit
+  const repositoryKey = getRepositoryKey(endpoint, commit)
+  const account = getAccountForCommit(endpoint, commit, accounts)
 
-      if (identities !== null) {
-        for (const { email, avatarURL } of identities) {
-          attributedEmails.set(getEmailKey(endpoint, owner, email), {
-            avatarURL,
-            expiresAt:
-              avatarURL === null
-                ? Date.now() + UnattributedEmailRetryLimit
-                : Infinity,
-          })
-        }
-        return { found: true, expiresAt: Date.now() + RetryLimit }
-      }
-    }
-
-    if (!reachable) {
-      unreachableRepositories.set(
-        getRepositoryKey(endpoint, commit),
-        Date.now() + RetryLimit
-      )
-    }
-
-    // A failed lookup has to be remembered just like a missing commit or
-    // we'd be left waiting on an answer that's never going to come.
+  // We may have given up on the repository while waiting for our turn
+  if (account === undefined || isRepositoryUnreachable(endpoint, commit)) {
     return { found: false, expiresAt: Date.now() + RetryLimit }
   }
-)
+
+  const identities = await API.fromAccount(account)
+    .fetchCommitIdentities(owner, name, sha)
+    .then(x => {
+      failedRepositories.delete(repositoryKey)
+      return x
+    })
+    .catch(() => {
+      const failures =
+        (failedRepositories.get(repositoryKey)?.failures ?? 0) + 1
+      failedRepositories.set(repositoryKey, {
+        failures,
+        retryAt: Date.now() + RetryLimit,
+      })
+      return null
+    })
+
+  for (const { email, avatarURL } of identities ?? []) {
+    attributedEmails.set(getEmailKey(endpoint, owner, email), {
+      avatarURL,
+      expiresAt:
+        avatarURL === null
+          ? Date.now() + UnattributedEmailRetryLimit
+          : Infinity,
+    })
+  }
+
+  // A failed lookup has to be remembered just like a missing commit or
+  // we'd be left waiting on an answer that's never going to come.
+  return { found: identities !== null, expiresAt: Date.now() + RetryLimit }
+}
 
 /** Whether we're yet to ask the host about the commit (or it's time to ask again) */
 function canLookUpCommit(lookup: ICommitLookup) {
@@ -212,7 +298,10 @@ export function getManagedUserAvatar(
       : { kind: 'resolved', avatarURL: attributed.avatarURL }
   }
 
-  if (isRepositoryUnreachable(endpoint, commit)) {
+  if (
+    getAccountForCommit(endpoint, commit, accounts) === undefined ||
+    isRepositoryUnreachable(endpoint, commit)
+  ) {
     return Unknown
   }
 
@@ -228,6 +317,56 @@ export function getManagedUserAvatar(
  * so this lets us ask about one commit per author rather than all of them.
  */
 const inFlightEmails = new Map<string, Promise<void>>()
+
+/** When (in milliseconds since the epoch) it's time to prune again */
+let pruneAt = 0
+
+/**
+ * Let go of everything that's expired. Most commits are only ever asked about
+ * once, and nothing else removes those, so we'd otherwise hold on to a little
+ * more for every commit scrolled past for as long as the app is running.
+ *
+ * Avatars that have been resolved don't expire and are kept.
+ */
+function pruneExpiredLookups() {
+  const now = Date.now()
+
+  if (now < pruneAt) {
+    return
+  }
+
+  pruneAt = now + RetryLimit
+
+  while (completedLookups.length > 0) {
+    const result = commitLookups.tryGet(completedLookups[0])
+
+    // They all last as long as each other so the rest are yet to expire too
+    if (result !== undefined && result.expiresAt > now) {
+      break
+    }
+
+    // No result means the commit is being asked about again, leave that be
+    if (result !== undefined) {
+      commitLookups.delete(completedLookups[0])
+    }
+
+    completedLookups.shift()
+  }
+
+  for (const [key, { expiresAt }] of attributedEmails) {
+    if (expiresAt <= now) {
+      attributedEmails.delete(key)
+    }
+  }
+
+  for (const [key, { retryAt }] of failedRepositories) {
+    // A repository that we've only just stopped holding off on needs its
+    // failures for a while longer, see isRepositoryUnreachable.
+    if (retryAt + RetryLimit <= now) {
+      failedRepositories.delete(key)
+    }
+  }
+}
 
 /**
  * Ask the host which users it attributes the user's commit to.
@@ -261,14 +400,21 @@ export async function resolveManagedUserAvatar(
     return resolveManagedUserAvatar(user, accounts)
   }
 
+  pruneExpiredLookups()
+
   const lookup = commitLookups
     .get({ endpoint, commit, accounts })
     .then(({ found }) => {
+      const attributed = attributedEmails.get(key)
+
       // The host may not see the same identities in a commit as we do (it
       // parses co-author trailers on its own terms for one). Treat an email
       // address it didn't mention as unattributed so we don't keep asking
       // about it for every commit it appears in.
-      if (found && !attributedEmails.has(key)) {
+      if (
+        found &&
+        (attributed === undefined || attributed.expiresAt <= Date.now())
+      ) {
         attributedEmails.set(key, {
           avatarURL: null,
           expiresAt: Date.now() + UnattributedEmailRetryLimit,

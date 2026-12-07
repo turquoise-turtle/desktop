@@ -50,7 +50,12 @@ function createUser(): UserWithCommit {
     email: `hubot-${id}@corp.example`,
     endpoint,
     avatarURL: undefined,
-    commit: { owner: 'corp', name: `repo-${id}`, sha: `sha-${id}` },
+    commit: {
+      owner: 'corp',
+      name: `repo-${id}`,
+      sha: `sha-${id}`,
+      accountLogin: managedAccount.login,
+    },
   }
 }
 
@@ -59,6 +64,14 @@ const withAnotherCommit = (user: UserWithCommit): UserWithCommit => ({
   ...user,
   commit: { ...user.commit, sha: `sha-${nextId++}` },
 })
+
+/** Get someone else as the author of another commit in the same repository */
+const withColleague = (user: UserWithCommit): UserWithCommit => ({
+  ...createUser(),
+  commit: { ...user.commit, sha: `sha-${nextId++}` },
+})
+
+const tick = () => new Promise(resolve => setImmediate(resolve))
 
 type Lookup = (
   owner: string,
@@ -122,6 +135,38 @@ describe('getManagedUserAvatar', () => {
     assert.equal(getManagedUserAvatar(user, [managedAccount]).kind, 'unknown')
   })
 
+  it("only asks on behalf of the repository's account", async t => {
+    const user = createUser()
+    const lookup = mockLookup(t, async () => [
+      { email: user.email, avatarURL: 'https://avatars.example/u/4?v=4' },
+    ])
+    const accounts = [personalAccount, managedAccount]
+    const { owner, name, sha } = user.commit
+    const unassigned = { owner, name, sha }
+
+    // A managed user doesn't get to see anyone else's private repositories
+    for (const commit of [
+      unassigned,
+      { ...unassigned, accountLogin: personalAccount.login },
+    ]) {
+      assert.equal(
+        getManagedUserAvatar({ ...user, commit }, accounts).kind,
+        'unknown'
+      )
+      await resolveManagedUserAvatar({ ...user, commit }, accounts)
+    }
+    assert.equal(lookup.mock.callCount(), 0)
+
+    await resolveManagedUserAvatar(user, accounts)
+    assert.equal(lookup.mock.callCount(), 1)
+
+    // What we've already learnt doesn't need an account
+    assert.equal(
+      getManagedUserAvatar({ ...user, commit: unassigned }, accounts).kind,
+      'resolved'
+    )
+  })
+
   it('is pending until the commit has been looked up', async t => {
     const user = createUser()
     const avatarURL = 'https://avatars.example/u/4?v=4'
@@ -171,7 +216,7 @@ describe('getManagedUserAvatar', () => {
     const user = createUser()
     const elsewhere = {
       ...user,
-      commit: { owner: 'elsewhere', name: 'repo', sha: 'elsewhere' },
+      commit: { ...user.commit, owner: 'elsewhere', sha: 'elsewhere' },
     }
     mockLookup(t, async owner => [
       {
@@ -227,18 +272,16 @@ describe('getManagedUserAvatar', () => {
 
   it("stops asking about a repository that can't be reached", async t => {
     const user = createUser()
-    const colleague = { ...createUser(), commit: user.commit }
     const lookup = mockLookup(t, async () => {
       throw new Error('Repository not found')
     })
 
     await resolveManagedUserAvatar(user, [managedAccount])
+    await resolveManagedUserAvatar(withColleague(user), [managedAccount])
+    await resolveManagedUserAvatar(withColleague(user), [managedAccount])
 
     // Neither other commits nor other authors are worth asking about
-    for (const other of [
-      withAnotherCommit(user),
-      withAnotherCommit(colleague),
-    ]) {
+    for (const other of [withAnotherCommit(user), withColleague(user)]) {
       assert.equal(
         getManagedUserAvatar(other, [managedAccount]).kind,
         'unknown'
@@ -246,7 +289,33 @@ describe('getManagedUserAvatar', () => {
       await resolveManagedUserAvatar(other, [managedAccount])
     }
 
-    assert.equal(lookup.mock.callCount(), 1)
+    assert.equal(lookup.mock.callCount(), 3)
+  })
+
+  it("doesn't give up on a repository over the odd failure", async t => {
+    const user = createUser()
+    const avatarURL = 'https://avatars.example/u/10?v=4'
+    const outcomes = ['fail', 'fail', 'ok', 'fail', 'fail']
+    mockLookup(t, async () => {
+      if (outcomes.shift() === 'fail') {
+        throw new Error('Network request failed')
+      }
+      return [{ email: user.email, avatarURL }]
+    })
+
+    for (let i = 0; i < 5; i++) {
+      const colleague = withColleague(user)
+      assert.equal(
+        getManagedUserAvatar(colleague, [managedAccount]).kind,
+        'pending'
+      )
+      await resolveManagedUserAvatar(colleague, [managedAccount])
+    }
+
+    assert.equal(
+      getManagedUserAvatar(withColleague(user), [managedAccount]).kind,
+      'pending'
+    )
   })
 
   it('tries again once enough time has passed', async t => {
@@ -284,6 +353,81 @@ describe('getManagedUserAvatar', () => {
 
     assert.equal(getManagedUserAvatar(later, [managedAccount]).kind, 'unknown')
     assert.equal(lookup.mock.callCount(), 1)
+  })
+
+  it('asks again about an email address the host never mentions', async t => {
+    const user = createUser()
+    const lookup = mockLookup(t, async () => [])
+
+    t.mock.timers.enable({ apis: ['Date'] })
+    await resolveManagedUserAvatar(user, [managedAccount])
+
+    t.mock.timers.tick(60 * 60 * 1000)
+    const later = withAnotherCommit(user)
+    assert.equal(getManagedUserAvatar(later, [managedAccount]).kind, 'pending')
+    await resolveManagedUserAvatar(later, [managedAccount])
+
+    // Once per hour is plenty, not once for every commit after the first hour
+    assert.equal(
+      getManagedUserAvatar(withAnotherCommit(user), [managedAccount]).kind,
+      'unknown'
+    )
+    assert.equal(lookup.mock.callCount(), 2)
+  })
+
+  it('only lets go of what has expired', async t => {
+    const user = createUser()
+    const unpushed = withColleague(user)
+    const avatarURL = 'https://avatars.example/u/3?v=4'
+    const lookup = mockLookup(t, async (_owner, _name, sha) =>
+      sha === user.commit.sha ? [{ email: user.email, avatarURL }] : null
+    )
+    // Later than anything the other tests have left behind
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
+
+    await resolveManagedUserAvatar(user, [managedAccount])
+    await resolveManagedUserAvatar(unpushed, [managedAccount])
+    t.mock.timers.tick(5 * 60 * 1000)
+
+    // Starting a lookup is what gets the expired ones cleaned up
+    await resolveManagedUserAvatar(createUser(), [managedAccount])
+    assert.equal(lookup.mock.callCount(), 3)
+
+    assert.deepEqual(
+      getManagedUserAvatar(withAnotherCommit(user), [managedAccount]),
+      { kind: 'resolved', avatarURL }
+    )
+    assert.equal(
+      getManagedUserAvatar(unpushed, [managedAccount]).kind,
+      'pending'
+    )
+  })
+
+  it('limits how many commits are asked about at once', async t => {
+    const user = createUser()
+    const users = [
+      user,
+      ...Array.from({ length: 7 }, () => withColleague(user)),
+    ]
+    const release = new Array<() => void>()
+    const lookup = mockLookup(
+      t,
+      () => new Promise(resolve => release.push(() => resolve([])))
+    )
+
+    const lookups = Promise.all(
+      users.map(u => resolveManagedUserAvatar(u, [managedAccount]))
+    )
+
+    await tick()
+    assert.equal(lookup.mock.callCount(), 6)
+
+    release.splice(0).forEach(fn => fn())
+    await tick()
+    assert.equal(lookup.mock.callCount(), 8)
+
+    release.splice(0).forEach(fn => fn())
+    await lookups
   })
 
   it('asks about one commit at a time for each email address', async t => {

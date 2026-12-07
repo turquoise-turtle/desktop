@@ -30,6 +30,9 @@ import { formatDate } from '../../lib/format-date'
 
 interface ICommitProps {
   readonly gitHubRepository: GitHubRepository | null
+
+  /** The login of the account that the repository is assigned to, if any */
+  readonly accountLogin?: string | null
   readonly commit: Commit
   readonly selectedCommits: ReadonlyArray<Commit>
   readonly emoji: Map<string, Emoji>
@@ -67,7 +70,8 @@ export class CommitListItem extends React.PureComponent<
     this.state = {
       avatarUsers: getAvatarUsersForCommit(
         props.gitHubRepository,
-        props.commit
+        props.commit,
+        props.accountLogin
       ),
     }
   }
@@ -77,7 +81,8 @@ export class CommitListItem extends React.PureComponent<
       this.setState({
         avatarUsers: getAvatarUsersForCommit(
           nextProps.gitHubRepository,
-          nextProps.commit
+          nextProps.commit,
+          nextProps.accountLogin
         ),
       })
     }

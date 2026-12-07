@@ -408,7 +408,8 @@ describe('API', () => {
       )
     })
 
-    it('throws when the repository is not found', async () => {
+    it('throws when the repository is not found', async t => {
+      const warning = t.mock.method(log, 'warn')
       const api = createAPI(
         async () =>
           new Response(
@@ -424,6 +425,8 @@ describe('API', () => {
         api.fetchCommitIdentities('desktop', 'desktop', 'abc123'),
         /Repository not found \(NOT_FOUND\)/
       )
+      // It's to be expected of repositories the account has no access to
+      assert.equal(warning.mock.callCount(), 0)
     })
 
     it('throws when the request fails', async () => {

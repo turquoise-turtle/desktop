@@ -112,7 +112,7 @@ function createState(
     selectedCommits.length === 1 && selectedCommits[0].summary.length === 0
 
   const allAvatarUsers = selectedCommits.flatMap(c =>
-    getAvatarUsersForCommit(repository.gitHubRepository, c)
+    getAvatarUsersForCommit(repository.gitHubRepository, c, repository.login)
   )
 
   const avatarUsers = uniqWith(

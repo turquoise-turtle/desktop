@@ -285,7 +285,9 @@ const getInitialStateForUser = (
   avatarToken?: string
 ): Pick<IAvatarState, 'user' | 'candidates' | 'avatarToken'> => {
   if (user && !user.avatarURL) {
-    user = botAvatarCache.tryGet({ user, accounts }) ?? user
+    const bot = botAvatarCache.tryGet({ user, accounts })
+    // The bot was cached along with whichever commit it was first seen in
+    user = bot ? { ...bot, commit: user.commit } : user
   }
 
   const managedUserAvatar = user
@@ -325,7 +327,10 @@ export class Avatar extends React.Component<IAvatarProps, IAvatarState> {
     if (
       props.user?.email !== state.user?.email ||
       props.user?.endpoint !== state.user?.endpoint ||
-      props.user?.name !== state.user?.name
+      props.user?.name !== state.user?.name ||
+      // A different commit by the same author may be one we can learn more
+      // from, the previous one might not have been pushed yet.
+      props.user?.commit?.sha !== state.user?.commit?.sha
     ) {
       return getInitialStateForUser(props.user, props.accounts, props.size)
     }
@@ -507,6 +512,11 @@ export class Avatar extends React.Component<IAvatarProps, IAvatarState> {
       oldUser?.email !== newUser?.email
     ) {
       this.resolveBotAvatar()
+    }
+
+    // The state is also rebuilt when only the name changes, which can leave
+    // us waiting on a lookup that nobody has started.
+    if (oldUser !== newUser) {
       this.resolveManagedUserAvatar()
     }
   }

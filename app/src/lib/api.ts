@@ -2232,33 +2232,13 @@ export class API {
     }
     `
 
+    let json: CommitIdentitiesResponse
+
     try {
       const response = await this.ghRequest('POST', '/graphql', {
         body: { query, variables: { owner, name, oid: sha } },
       })
-      const json = await parsedResponse<CommitIdentitiesResponse>(response)
-      const repository = json.data?.repository
-
-      if (!repository) {
-        // Only the error types, the messages tend to name the organisation
-        const types = json.errors?.map(e => e.type ?? 'UNKNOWN').join(', ')
-        throw new Error(`Repository not found (${types || 'no errors'})`)
-      }
-
-      const commit = repository.object
-
-      if (!commit) {
-        return null
-      }
-
-      return [
-        ...(commit.authors?.nodes ?? []),
-        commit.committer ?? null,
-      ].flatMap(actor =>
-        actor?.email
-          ? [{ email: actor.email, avatarURL: actor.user?.avatarUrl ?? null }]
-          : []
-      )
+      json = await parsedResponse<CommitIdentitiesResponse>(response)
     } catch (e) {
       log.warn(
         `fetchCommitIdentities: failed with endpoint ${this.endpoint}`,
@@ -2266,6 +2246,35 @@ export class API {
       )
       throw e
     }
+
+    const repository = json.data?.repository
+
+    if (!repository) {
+      // Only the error types, the messages tend to name the organisation
+      const types = json.errors?.map(e => e.type ?? 'UNKNOWN').join(', ')
+      const error = new Error(`Repository not found (${types || 'no errors'})`)
+
+      // No account gets to see every repository and we're asked about plenty
+      // of commits in each of them, that would be a lot of warnings.
+      log.debug(
+        `fetchCommitIdentities: failed with endpoint ${this.endpoint}`,
+        error
+      )
+      throw error
+    }
+
+    const commit = repository.object
+
+    if (!commit) {
+      return null
+    }
+
+    return [...(commit.authors?.nodes ?? []), commit.committer ?? null].flatMap(
+      actor =>
+        actor?.email
+          ? [{ email: actor.email, avatarURL: actor.user?.avatarUrl ?? null }]
+          : []
+    )
   }
 
   /**

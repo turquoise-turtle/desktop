@@ -72,7 +72,12 @@ describe('Avatar', () => {
         email: 'hubot@corp.example',
         endpoint,
         avatarURL: undefined,
-        commit: { owner: 'corp', name: 'repo', sha: 'avatar-test-2' },
+        commit: {
+          owner: 'corp',
+          name: 'repo',
+          sha: 'avatar-test-2',
+          accountLogin: 'mona_corp',
+        },
       }
       t.mock.method(API.prototype, 'fetchCommitIdentities', async () => [
         { email: user.email, avatarURL: 'https://avatars.example/u/2?v=4' },
@@ -99,7 +104,12 @@ describe('Avatar', () => {
         email: 'hubot-unpushed@corp.example',
         endpoint,
         avatarURL: undefined,
-        commit: { owner: 'corp', name: 'repo', sha: 'avatar-test-3' },
+        commit: {
+          owner: 'corp',
+          name: 'repo',
+          sha: 'avatar-test-3',
+          accountLogin: 'mona_corp',
+        },
       }
       t.mock.method(API.prototype, 'fetchCommitIdentities', async () => null)
 
@@ -111,6 +121,113 @@ describe('Avatar', () => {
         assert.equal(
           getImageSource(container),
           'https://avatars.githubusercontent.com/u/e?email=hubot-unpushed%40corp.example&s=64'
+        )
+      )
+    })
+
+    it('asks about another commit by the same author', async t => {
+      const email = 'hubot-reused@corp.example'
+      const unpushed: IAvatarUser = {
+        name: 'Hubot',
+        email,
+        endpoint,
+        avatarURL: undefined,
+        commit: {
+          owner: 'corp',
+          name: 'repo',
+          sha: 'avatar-test-6',
+          accountLogin: 'mona_corp',
+        },
+      }
+      const pushed: IAvatarUser = {
+        ...unpushed,
+        commit: {
+          owner: 'corp',
+          name: 'repo',
+          sha: 'avatar-test-7',
+          accountLogin: 'mona_corp',
+        },
+      }
+      t.mock.method(
+        API.prototype,
+        'fetchCommitIdentities',
+        async (_owner: string, _name: string, sha: string) =>
+          sha === pushed.commit?.sha
+            ? [{ email, avatarURL: 'https://avatars.example/u/4?v=4' }]
+            : null
+      )
+
+      const { container, rerender } = render(
+        <Avatar user={unpushed} accounts={[managedAccount]} />
+      )
+
+      await waitFor(() =>
+        assert.equal(
+          getImageSource(container),
+          'https://avatars.githubusercontent.com/u/e?email=hubot-reused%40corp.example&s=64'
+        )
+      )
+
+      rerender(<Avatar user={pushed} accounts={[managedAccount]} />)
+
+      await waitFor(() =>
+        assert.equal(
+          getImageSource(container),
+          'https://avatars.example/u/4?v=4&s=64'
+        )
+      )
+    })
+
+    it('asks about another commit when only the name changes', async t => {
+      const email = 'hubot-renamed@corp.example'
+      const unpushed: IAvatarUser = {
+        name: 'Hubot',
+        email,
+        endpoint,
+        avatarURL: undefined,
+        commit: {
+          owner: 'corp',
+          name: 'repo',
+          sha: 'avatar-test-4',
+          accountLogin: 'mona_corp',
+        },
+      }
+      const pushed: IAvatarUser = {
+        ...unpushed,
+        name: 'hubot',
+        commit: {
+          owner: 'corp',
+          name: 'repo',
+          sha: 'avatar-test-5',
+          accountLogin: 'mona_corp',
+        },
+      }
+      t.mock.method(
+        API.prototype,
+        'fetchCommitIdentities',
+        async (_owner: string, _name: string, sha: string) =>
+          sha === pushed.commit?.sha
+            ? [{ email, avatarURL: 'https://avatars.example/u/3?v=4' }]
+            : null
+      )
+
+      const { container, rerender } = render(
+        <Avatar user={unpushed} accounts={[managedAccount]} />
+      )
+
+      await waitFor(() =>
+        assert.equal(
+          getImageSource(container),
+          'https://avatars.githubusercontent.com/u/e?email=hubot-renamed%40corp.example&s=64'
+        )
+      )
+
+      rerender(<Avatar user={pushed} accounts={[managedAccount]} />)
+
+      await waitFor(() =>
+        assert.equal(
+          getImageSource(container),
+          'https://avatars.example/u/3?v=4&s=64'
         )
       )
     })

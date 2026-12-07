@@ -26,8 +26,8 @@ export interface IAvatarUser {
   readonly endpoint: string | null
 
   /**
-   * A commit in a GitHub repository that the user is an author, co-author,
-   * or committer of, if known.
+   * A commit in a private GitHub repository that the user is an author,
+   * co-author, or committer of, if known.
    *
    * This lets us ask the host which user it attributes the commit to when the
    * avatar can't be looked up by email address alone.
@@ -45,24 +45,39 @@ export interface IAvatarUserCommit {
 
   /** The SHA of the commit */
   readonly sha: string
+
+  /**
+   * The login of the account that the repository is assigned to, if any.
+   *
+   * More than one account can be signed in to the same endpoint and it's
+   * only the repository's own that we can expect the host to let see it.
+   */
+  readonly accountLogin?: string
 }
 
 /**
  * Get the avatar user for an author.
  *
- * @param sha The SHA of a commit made by the author, if there is one
+ * @param sha          The SHA of a commit made by the author, if there is one
+ * @param accountLogin The login of the account that the repository is
+ *                     assigned to, if any
  */
 export function getAvatarUserFromAuthor(
   author: CommitIdentity | GitAuthor,
   gitHubRepository: GitHubRepository | null,
-  sha?: string
+  sha?: string,
+  accountLogin?: string | null
 ) {
+  // The email lookup only comes up short for Enterprise Managed Users and
+  // they can't contribute to public repositories. The host considers internal
+  // repositories private as well.
   const commit: IAvatarUserCommit | undefined =
-    gitHubRepository !== null && sha !== undefined
+    gitHubRepository?.isPrivate === true && sha !== undefined
       ? {
           owner: gitHubRepository.owner.login,
           name: gitHubRepository.name,
           sha,
+          ...(accountLogin ? { accountLogin } : {}),
         }
       : undefined
 
@@ -86,21 +101,24 @@ export function getAvatarUserFromAuthor(
  * @param gitHubRepository
  * @param gitHubUsers
  * @param commit
+ * @param accountLogin The login of the account that the repository is
+ *                     assigned to, if any
  */
 export function getAvatarUsersForCommit(
   gitHubRepository: GitHubRepository | null,
-  commit: Commit
+  commit: Commit,
+  accountLogin?: string | null
 ) {
   const avatarUsers = []
 
   const { sha } = commit
 
   avatarUsers.push(
-    getAvatarUserFromAuthor(commit.author, gitHubRepository, sha)
+    getAvatarUserFromAuthor(commit.author, gitHubRepository, sha, accountLogin)
   )
   avatarUsers.push(
     ...commit.coAuthors.map(x =>
-      getAvatarUserFromAuthor(x, gitHubRepository, sha)
+      getAvatarUserFromAuthor(x, gitHubRepository, sha, accountLogin)
     )
   )
 
@@ -117,7 +135,12 @@ export function getAvatarUsersForCommit(
     !coAuthoredByCommitter
   ) {
     avatarUsers.push(
-      getAvatarUserFromAuthor(commit.committer, gitHubRepository, sha)
+      getAvatarUserFromAuthor(
+        commit.committer,
+        gitHubRepository,
+        sha,
+        accountLogin
+      )
     )
   }
 

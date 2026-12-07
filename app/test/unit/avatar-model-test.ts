@@ -20,8 +20,12 @@ const commit = new Commit(
 )
 
 describe('getAvatarUsersForCommit', () => {
-  it('references the commit for every user in a GitHub repository', () => {
-    const gitHubRepository = gitHubRepoFixture({ owner: 'corp', name: 'repo' })
+  it('references the commit for every user in a private repository', () => {
+    const gitHubRepository = gitHubRepoFixture({
+      owner: 'corp',
+      name: 'repo',
+      isPrivate: true,
+    })
     const users = getAvatarUsersForCommit(gitHubRepository, commit)
 
     assert.deepEqual(
@@ -31,6 +35,36 @@ describe('getAvatarUsersForCommit', () => {
         ['hubot@corp.example', { owner: 'corp', name: 'repo', sha: 'abc123' }],
       ]
     )
+  })
+
+  it('includes the account that the repository is assigned to', () => {
+    const gitHubRepository = gitHubRepoFixture({
+      owner: 'corp',
+      name: 'repo',
+      isPrivate: true,
+    })
+    const users = getAvatarUsersForCommit(gitHubRepository, commit, 'mona_corp')
+
+    assert.deepEqual(
+      users.map(u => u.commit?.accountLogin),
+      ['mona_corp', 'mona_corp']
+    )
+  })
+
+  it("doesn't reference the commit in public repositories", () => {
+    for (const isPrivate of [false, undefined]) {
+      const gitHubRepository = gitHubRepoFixture({
+        owner: 'desktop',
+        name: 'desktop',
+        isPrivate,
+      })
+      const users = getAvatarUsersForCommit(gitHubRepository, commit)
+
+      assert.deepEqual(
+        users.map(u => u.commit),
+        [undefined, undefined]
+      )
+    }
   })
 
   it("doesn't reference the commit outside of GitHub repositories", () => {
